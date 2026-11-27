@@ -43,7 +43,7 @@ const ADD_JOB_PROMPTS = {
   workType: `ประเภทงาน\n\n${WORK_TYPES.map((opt, i) => `${i + 1}. ${opt}`).join('\n')}`,
   workTypeOther: 'อื่นๆ โปรดระบุ',
   plannedDate: 'วันที่ปฏิบัติงาน เช่น 15/09/2026',
-  plannedTime: 'เวลา (HH:MM-HH:MM) เช่น 09:00-12:00',
+  plannedTime: 'เวลา (HH:MM-HH:MM) เช่น 09:00-12:00\nหรือกดเลือกเวลาเริ่มจากปุ่มด้านล่าง',
   description: 'รายละเอียดงาน (ถ้าไม่มีพิมพ์ - หรือ ข้าม)'
 };
 
@@ -96,7 +96,7 @@ const CANCEL_JOB_PROMPTS = {
 const ACTUAL_PROMPTS = {
   srNumber: 'พิมพ์เลขที่งานที่ต้องการบันทึกผลจริง เช่น SR-202609-0034',
   actualDate: 'วันที่ทำงานจริง (วว/ดด/ปปปป) เช่น 20/09/2026',
-  actualTime: 'เวลาที่ทำงานจริง (HH:MM-HH:MM) เช่น 09:00-12:00',
+  actualTime: 'เวลาที่ทำงานจริง (HH:MM-HH:MM) เช่น 09:00-12:00\nหรือกดเลือกเวลาเริ่มจากปุ่มด้านล่าง',
   actualLocation: 'สถานที่จริง',
   actualDescription: 'รายละเอียดงานที่ทำได้จริง',
   repairCompleted: 'งานซ่อมนี้เสร็จหรือยัง?\n1. เสร็จแล้ว\n2. ยังไม่เสร็จ',
@@ -148,9 +148,95 @@ const verifySignature = (req) => {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const REPLY_MAX_ATTEMPTS = 3;
 
+// ปุ่มให้กดแทนการพิมพ์ LINE ใส่ได้ไม่เกิน 13 ปุ่ม และชื่อปุ่มยาวไม่เกิน 20 ตัวอักษร
+const MAX_QUICK_REPLY = 13;
+const QUICK_REPLY_LABEL_MAX = 20;
+const STOP_BUTTON = 'หยุด';
+const SKIP_TEXT = 'ข้าม';
+const SUPERVISOR_MENU = ['รออนุมัติ', 'รอตรวจรับ'];
+const SINGLE_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// เมนูหลักของทุกคนอยู่ใน Rich Menu ที่ตั้งใน LINE OA Manager
+// ที่นี่เพิ่มแค่ปุ่มของหัวหน้าช่าง เพราะ Rich Menu แยกตามตำแหน่งไม่ได้
+const menuButtons = (user) => (isSupervisorRole(user.role) ? SUPERVISOR_MENU : []);
+
+// ปุ่มแบบข้อความ กดแล้วเหมือนพิมพ์ข้อความนั้นเอง
+const messageAction = (label, text = label) => ({ type: 'message', label, text });
+// ปุ่มที่ส่งข้อมูลกลับมาที่ระบบโดยตรง ใช้กับปุ่มยืนยันของหัวหน้า
+const postbackAction = (label, data, displayText) => ({ type: 'postback', label, data, displayText });
+// ปุ่มเปิดปฏิทินหรือนาฬิกาของ LINE ผลที่เลือกจะกลับมาเป็น postback
+const pickerAction = (label, mode, extra = {}) => ({ type: 'datetimepicker', label, data: `pick=${mode}`, mode, ...extra });
+
+const toQuickReply = (buttons) => {
+  if (!buttons.length) return undefined;
+  return {
+    items: buttons.slice(0, MAX_QUICK_REPLY).map((button) => {
+      const action = typeof button === 'string' ? messageAction(button) : button;
+      return { type: 'action', action: { ...action, label: action.label.slice(0, QUICK_REPLY_LABEL_MAX) } };
+    })
+  };
+};
+
+const datePickerButtons = () => [pickerAction('📅 เลือกวันที่', 'date'), STOP_BUTTON];
+
+// ปุ่มแรกของขั้นตอนเวลา ถ้าขั้นนั้นข้ามได้จะมีปุ่มข้ามวางไว้หน้าสุด
+const timePickerButtons = (skipLabel) => [
+  ...(skipLabel ? [messageAction(skipLabel, SKIP_TEXT)] : []),
+  pickerAction('🕘 เวลาเริ่ม', 'time'),
+  STOP_BUTTON
+];
+
+// บวกนาทีให้เวลาแบบ HH:MM แต่ไม่เกิน 23:59 เพราะนาฬิกาของ LINE เลือกข้ามวันไม่ได้
+const addMinutes = (time, minutes) => {
+  const [hour, minute] = time.split(':').map(Number);
+  const total = Math.min(hour * 60 + minute + minutes, 23 * 60 + 59);
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+};
+
+// นาฬิกาเวลาจบเปิดมาที่เวลาเริ่มบวกหนึ่งชั่วโมง และเลือกเวลาเท่ากับหรือก่อนเวลาเริ่มไม่ได้
+const endTimePickerButtons = (startTime) => [
+  pickerAction('🕔 เวลาจบ', 'time', { initial: addMinutes(startTime, 60), min: addMinutes(startTime, 1) }),
+  STOP_BUTTON
+];
+
+// รับเวลาได้ทั้งพิมพ์ช่วงเต็ม หรือเลือกเวลาเริ่มแล้วค่อยเลือกเวลาจบ
+// ถ้าได้แค่เวลาเริ่มจะจำไว้ใน data แล้วคืนข้อความกับปุ่มที่ต้องถามต่อ
+const readTimeInput = (value, data) => {
+  if (data.pendingStartTime && SINGLE_TIME_PATTERN.test(value)) {
+    const startTime = data.pendingStartTime;
+    const range = parseTimeRange(`${startTime}-${value}`);
+    // เวลาจบไม่ถูกต้อง ให้ถามแค่เวลาจบใหม่ ไม่ต้องเลือกเวลาเริ่มซ้ำ
+    if (!range) {
+      return { reply: { text: `เวลาจบต้องหลังเวลาเริ่ม ${startTime}\nกดเลือกเวลาจบใหม่`, buttons: endTimePickerButtons(startTime) } };
+    }
+    delete data.pendingStartTime;
+    return { range };
+  }
+  if (SINGLE_TIME_PATTERN.test(value)) {
+    data.pendingStartTime = value;
+    return { reply: { text: `เวลาเริ่ม ${value}\nกดเลือกเวลาจบ หรือพิมพ์ เช่น 12:30`, buttons: endTimePickerButtons(value) } };
+  }
+  delete data.pendingStartTime;
+  return { range: parseTimeRange(value) };
+};
+
+// งานของคนนี้ที่ทำขั้นต่อไปได้ ทำเป็นปุ่มให้กดเลือกแทนการพิมพ์เลขที่งาน
+const orderButtons = async (user, statusWhere, direction = 'ASC') => {
+  const orders = await WorkOrder.findAll({
+    where: { technicianId: user.id, status: statusWhere },
+    attributes: ['srNumber'],
+    order: [['plannedDate', direction]],
+    limit: MAX_QUICK_REPLY - 1
+  });
+  return [...orders.map((order) => order.srNumber), STOP_BUTTON];
+};
+
+// ข้อความชวนกดปุ่มเลือกงาน ใส่เฉพาะตอนที่มีงานให้เลือกจริง
+const pickOrderHint = (buttons) => (buttons.length > 1 ? '\nหรือกดเลือกงานจากปุ่มด้านล่าง' : '');
+
 // DNS ของ api.line.me ในเน็ตเวิร์กออฟฟิศนี้บางครั้งหลุดแล้วกลับมาใช้ได้เอง
 // retry รอบเดียวทันทีไม่พอ ต้องรอสักครู่แล้วลองใหม่หลายรอบ
-const replyText = async (replyToken, text, attempt = 1) => {
+const replyText = async (replyToken, text, buttons = [], attempt = 1) => {
   let res;
   try {
     res = await fetch(LINE_REPLY_URL, {
@@ -159,7 +245,7 @@ const replyText = async (replyToken, text, attempt = 1) => {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${process.env.LINE_CHANNEL_ACCESS_TOKEN}`
       },
-      body: JSON.stringify({ replyToken, messages: [{ type: 'text', text }] }),
+      body: JSON.stringify({ replyToken, messages: [{ type: 'text', text, quickReply: toQuickReply(buttons) }] }),
       // ถ้าไม่ตั้ง timeout นี้ DNS ที่ค้างจะรอ undici ประมาณ 10 วินาทีกว่าจะยอมแพ้เอง
       // ตั้งให้ fail เร็วขึ้นเพื่อให้ retry มีเวลาช่วยจริง
       signal: AbortSignal.timeout(5000)
@@ -168,7 +254,7 @@ const replyText = async (replyToken, text, attempt = 1) => {
     if (attempt < REPLY_MAX_ATTEMPTS) {
       logger.warn(`LINE reply network error (attempt ${attempt}/${REPLY_MAX_ATTEMPTS}), retrying: ${error.message}`);
       await sleep(800 * attempt);
-      return replyText(replyToken, text, attempt + 1);
+      return replyText(replyToken, text, buttons, attempt + 1);
     }
     logger.error(`LINE reply failed after ${REPLY_MAX_ATTEMPTS} attempts: ${error.message}`);
     return;
@@ -188,7 +274,7 @@ const finishLogin = async (user, lineUserId, replyToken) => {
   logger.info(`LINE account linked: ${user.username}`);
   const roleHelp = isSupervisorRole(user.role) ? `\n\n${APPROVE_HELP_TEXT}` : '';
   return replyText(replyToken,
-    `เชื่อมบัญชีสำเร็จ สวัสดีคุณ ${user.fullName}\n\n${HELP_TEXT}${roleHelp}\n\n${LOGIN_SWITCH_TEXT}`);
+    `เชื่อมบัญชีสำเร็จ สวัสดีคุณ ${user.fullName}\n\n${HELP_TEXT}${roleHelp}\n\n${LOGIN_SWITCH_TEXT}`, menuButtons(user));
 };
 
 // จงใจใช้ข้อความเดียวกันไม่ว่าจะเป็นชื่อผู้ใช้ผิดหรือรหัสผ่านผิด กันคนร้ายไล่เดาว่าชื่อไหนมีจริง
@@ -231,7 +317,7 @@ const startLoginSession = (lineUserId, replyToken) => {
   }
   lineSession.set(lineUserId, { flow: 'login', step: 'username', data: {} });
   return replyText(replyToken,
-    `เข้าสู่ระบบ (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${LOGIN_PROMPTS.username}`);
+    `เข้าสู่ระบบ (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${LOGIN_PROMPTS.username}`, [STOP_BUTTON]);
 };
 
 const handleLoginStep = async (text, lineUserId, replyToken, session) => {
@@ -247,7 +333,7 @@ const handleLoginStep = async (text, lineUserId, replyToken, session) => {
   if (step === 'username') {
     data.username = value;
     lineSession.set(lineUserId, { flow: 'login', step: 'password', data });
-    return replyText(replyToken, LOGIN_PROMPTS.password);
+    return replyText(replyToken, LOGIN_PROMPTS.password, [STOP_BUTTON]);
   }
 
   // ขั้นตอนรหัสผ่าน
@@ -290,11 +376,11 @@ const finishAddJob = async (technician, data, replyToken) => {
   try {
     workOrder = await createWorkOrder({ technician, ...data });
   } catch (error) {
-    return replyText(replyToken, serviceErrorText(error));
+    return replyText(replyToken, serviceErrorText(error), menuButtons(technician));
   }
   return replyText(replyToken,
     `เพิ่มงานสำเร็จ\nเลขที่: ${workOrder.srNumber}\nลูกค้า: ${workOrder.customerName}\n` +
-    `วันที่: ${formatThaiDate(data.plannedDate)}\n\nสถานะ: รอหัวหน้าอนุมัติ`);
+    `วันที่: ${formatThaiDate(data.plannedDate)}\n\nสถานะ: รอหัวหน้าอนุมัติ`, menuButtons(technician));
 };
 
 // รูปแบบพิมพ์รวดเดียว กรอกทุกฟิลด์พร้อมป้ายกำกับในข้อความเดียว
@@ -342,15 +428,17 @@ const handleAddJob = async (text, technician, replyToken) => {
 const startAddJobSession = (lineUserId, replyToken) => {
   lineSession.set(lineUserId, { flow: 'addJob', step: 'customerName', data: {} });
   return replyText(replyToken,
-    `เริ่มเพิ่มงานใหม่ (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${ADD_JOB_PROMPTS.customerName}`);
+    `เริ่มเพิ่มงานใหม่ (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${ADD_JOB_PROMPTS.customerName}`, [STOP_BUTTON]);
 };
+
+const WORK_TYPE_BUTTONS = [...WORK_TYPES, STOP_BUTTON];
 
 const handleAddJobStep = async (text, technician, lineUserId, replyToken, session) => {
   const value = text.trim();
 
   if (ABORT_KEYWORDS.includes(value)) {
     lineSession.clear(lineUserId);
-    return replyText(replyToken, 'ยกเลิกการเพิ่มงานแล้ว');
+    return replyText(replyToken, 'ยกเลิกการเพิ่มงานแล้ว', menuButtons(technician));
   }
 
   const { step, data } = session;
@@ -361,16 +449,16 @@ const handleAddJobStep = async (text, technician, lineUserId, replyToken, sessio
     if (hospital) {
       data.customerLocation = hospital.address;
       lineSession.set(lineUserId, { flow: 'addJob', step: 'workType', data });
-      return replyText(replyToken, `เติมสถานที่ให้อัตโนมัติ: ${data.customerLocation}\n\n${ADD_JOB_PROMPTS.workType}`);
+      return replyText(replyToken, `เติมสถานที่ให้อัตโนมัติ: ${data.customerLocation}\n\n${ADD_JOB_PROMPTS.workType}`, WORK_TYPE_BUTTONS);
     }
     lineSession.set(lineUserId, { flow: 'addJob', step: 'customerLocation', data });
-    return replyText(replyToken, ADD_JOB_PROMPTS.customerLocation);
+    return replyText(replyToken, ADD_JOB_PROMPTS.customerLocation, [STOP_BUTTON]);
   }
 
   if (step === 'customerLocation') {
     data.customerLocation = value;
     lineSession.set(lineUserId, { flow: 'addJob', step: 'workType', data });
-    return replyText(replyToken, ADD_JOB_PROMPTS.workType);
+    return replyText(replyToken, ADD_JOB_PROMPTS.workType, WORK_TYPE_BUTTONS);
   }
 
   if (step === 'workType') {
@@ -378,15 +466,15 @@ const handleAddJobStep = async (text, technician, lineUserId, replyToken, sessio
       (opt, i) => value === String(i + 1) || value.toLowerCase() === opt.toLowerCase()
     );
     if (optionIndex === -1) {
-      return replyText(replyToken, `เลือกไม่ถูกต้อง กรุณาพิมพ์ตัวเลข 1-${WORK_TYPES.length}\n\n${ADD_JOB_PROMPTS.workType}`);
+      return replyText(replyToken, `เลือกไม่ถูกต้อง กรุณาพิมพ์ตัวเลข 1-${WORK_TYPES.length}\n\n${ADD_JOB_PROMPTS.workType}`, WORK_TYPE_BUTTONS);
     }
     if (WORK_TYPES[optionIndex] === OTHER_TYPE) {
       lineSession.set(lineUserId, { flow: 'addJob', step: 'workTypeOther', data });
-      return replyText(replyToken, ADD_JOB_PROMPTS.workTypeOther);
+      return replyText(replyToken, ADD_JOB_PROMPTS.workTypeOther, [STOP_BUTTON]);
     }
     data.workType = WORK_TYPES[optionIndex];
     lineSession.set(lineUserId, { flow: 'addJob', step: 'plannedDate', data });
-    return replyText(replyToken, ADD_JOB_PROMPTS.plannedDate);
+    return replyText(replyToken, ADD_JOB_PROMPTS.plannedDate, datePickerButtons());
   }
 
   if (step === 'workTypeOther') {
@@ -394,29 +482,33 @@ const handleAddJobStep = async (text, technician, lineUserId, replyToken, sessio
     const note = `ประเภทงาน: ${value}`;
     data.description = data.description ? `${note}\n${data.description}` : note;
     lineSession.set(lineUserId, { flow: 'addJob', step: 'plannedDate', data });
-    return replyText(replyToken, ADD_JOB_PROMPTS.plannedDate);
+    return replyText(replyToken, ADD_JOB_PROMPTS.plannedDate, datePickerButtons());
   }
 
   if (step === 'plannedDate') {
     const date = parseThaiDate(value);
     if (!date) {
-      return replyText(replyToken, 'รูปแบบวันที่ไม่ถูกต้อง ลองใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026');
+      return replyText(replyToken, 'รูปแบบวันที่ไม่ถูกต้อง ลองใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026', datePickerButtons());
     }
     data.plannedDate = date;
     lineSession.set(lineUserId, { flow: 'addJob', step: 'plannedTime', data });
-    return replyText(replyToken, ADD_JOB_PROMPTS.plannedTime);
+    return replyText(replyToken, ADD_JOB_PROMPTS.plannedTime, timePickerButtons());
   }
 
   if (step === 'plannedTime') {
     // ฟิลด์นี้บังคับกรอก ไม่รับข้ามหรือไม่มี เหมือนฟิลด์อื่นที่เป็นตัวเลือก
-    const range = parseTimeRange(value);
+    const { range, reply } = readTimeInput(value, data);
+    if (reply) {
+      lineSession.set(lineUserId, { flow: 'addJob', step: 'plannedTime', data });
+      return replyText(replyToken, reply.text, reply.buttons);
+    }
     if (!range) {
-      return replyText(replyToken, 'รูปแบบเวลาไม่ถูกต้อง กรุณาระบุเวลา (HH:MM-HH:MM) เช่น 09:00-12:00 โดยเวลาจบต้องหลังเวลาเริ่ม');
+      return replyText(replyToken, 'รูปแบบเวลาไม่ถูกต้อง กรุณาระบุเวลา (HH:MM-HH:MM) เช่น 09:00-12:00 โดยเวลาจบต้องหลังเวลาเริ่ม', timePickerButtons());
     }
     data.plannedStartTime = range.start;
     data.plannedEndTime = range.end;
     lineSession.set(lineUserId, { flow: 'addJob', step: 'description', data });
-    return replyText(replyToken, ADD_JOB_PROMPTS.description);
+    return replyText(replyToken, ADD_JOB_PROMPTS.description, [SKIP_TEXT, STOP_BUTTON]);
   }
 
   // ขั้นตอนรายละเอียด
@@ -440,10 +532,11 @@ const findOrderForAction = async (srNumber, user, { verb }) => {
   return { order, isOwner, isSupervisor };
 };
 
-const startRescheduleSession = (lineUserId, replyToken) => {
+const startRescheduleSession = async (technician, lineUserId, replyToken) => {
   lineSession.set(lineUserId, { flow: 'reschedule', step: 'srNumber', data: {} });
+  const buttons = await orderButtons(technician, RESCHEDULABLE_STATUSES);
   return replyText(replyToken,
-    `เลื่อนงาน (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${RESCHEDULE_PROMPTS.srNumber}`);
+    `เลื่อนงาน (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${RESCHEDULE_PROMPTS.srNumber}${pickOrderHint(buttons)}`, buttons);
 };
 
 const handleRescheduleStep = async (text, technician, lineUserId, replyToken, session) => {
@@ -451,7 +544,7 @@ const handleRescheduleStep = async (text, technician, lineUserId, replyToken, se
 
   if (ABORT_KEYWORDS.includes(value)) {
     lineSession.clear(lineUserId);
-    return replyText(replyToken, 'ยกเลิกการเลื่อนงานแล้ว');
+    return replyText(replyToken, 'ยกเลิกการเลื่อนงานแล้ว', menuButtons(technician));
   }
 
   const { step, data } = session;
@@ -459,54 +552,55 @@ const handleRescheduleStep = async (text, technician, lineUserId, replyToken, se
   if (step === 'srNumber') {
     const found = await findOrderForAction(value, technician, { verb: 'เลื่อน' });
     if (found.notFound) {
-      return replyText(replyToken, `ไม่พบงานเลขที่ ${value} กรุณาลองใหม่`);
+      return replyText(replyToken, `ไม่พบงานเลขที่ ${value} กรุณาลองใหม่`, await orderButtons(technician, RESCHEDULABLE_STATUSES));
     }
     if (found.denied) {
       lineSession.clear(lineUserId);
-      return replyText(replyToken, found.denied);
+      return replyText(replyToken, found.denied, menuButtons(technician));
     }
     const { order } = found;
     if (!RESCHEDULABLE_STATUSES.includes(order.status)) {
       lineSession.clear(lineUserId);
-      return replyText(replyToken, `งาน ${value} มีสถานะ "${statusLabel(order.status)}" ไม่สามารถเลื่อนได้`);
+      return replyText(replyToken, `งาน ${value} มีสถานะ "${statusLabel(order.status)}" ไม่สามารถเลื่อนได้`, menuButtons(technician));
     }
     data.orderId = order.id;
     lineSession.set(lineUserId, { flow: 'reschedule', step: 'newDate', data });
     return replyText(replyToken,
-      `${orderSummaryLines(order)}\nวันที่เดิม: ${formatThaiDate(order.plannedDate)}\n\n${RESCHEDULE_PROMPTS.newDate}`);
+      `${orderSummaryLines(order)}\nวันที่เดิม: ${formatThaiDate(order.plannedDate)}\n\n${RESCHEDULE_PROMPTS.newDate}`, datePickerButtons());
   }
 
   if (step === 'newDate') {
     const date = parseThaiDate(value);
     if (!date) {
-      return replyText(replyToken, 'รูปแบบวันที่ไม่ถูกต้อง ลองใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026');
+      return replyText(replyToken, 'รูปแบบวันที่ไม่ถูกต้อง ลองใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026', datePickerButtons());
     }
     data.newDate = date;
     lineSession.set(lineUserId, { flow: 'reschedule', step: 'reason', data });
-    return replyText(replyToken, RESCHEDULE_PROMPTS.reason);
+    return replyText(replyToken, RESCHEDULE_PROMPTS.reason, [STOP_BUTTON]);
   }
 
   // ขั้นตอนเหตุผล
   lineSession.clear(lineUserId);
   const order = await WorkOrder.findByPk(data.orderId);
   if (!order) {
-    return replyText(replyToken, 'ไม่พบงานนี้แล้ว (อาจถูกลบไปแล้ว)');
+    return replyText(replyToken, 'ไม่พบงานนี้แล้ว (อาจถูกลบไปแล้ว)', menuButtons(technician));
   }
   try {
     await rescheduleWorkOrder(order, {
       newDate: data.newDate, reason: value, changedById: technician.id, changedByName: technician.fullName, actorLabel: technician.username
     });
   } catch (error) {
-    return replyText(replyToken, serviceErrorText(error));
+    return replyText(replyToken, serviceErrorText(error), menuButtons(technician));
   }
   return replyText(replyToken,
-    `เลื่อนงาน ${order.srNumber} สำเร็จ\nวันที่ใหม่: ${formatThaiDate(data.newDate)}\nสถานะ: รอหัวหน้าอนุมัติอีกครั้ง`);
+    `เลื่อนงาน ${order.srNumber} สำเร็จ\nวันที่ใหม่: ${formatThaiDate(data.newDate)}\nสถานะ: รอหัวหน้าอนุมัติอีกครั้ง`, menuButtons(technician));
 };
 
-const startCancelJobSession = (lineUserId, replyToken) => {
+const startCancelJobSession = async (technician, lineUserId, replyToken) => {
   lineSession.set(lineUserId, { flow: 'cancelJob', step: 'srNumber', data: {} });
+  const buttons = await orderButtons(technician, CANCELLABLE_STATUSES);
   return replyText(replyToken,
-    `ยกเลิกงาน (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${CANCEL_JOB_PROMPTS.srNumber}`);
+    `ยกเลิกงาน (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${CANCEL_JOB_PROMPTS.srNumber}${pickOrderHint(buttons)}`, buttons);
 };
 
 const handleCancelJobStep = async (text, technician, lineUserId, replyToken, session) => {
@@ -514,7 +608,7 @@ const handleCancelJobStep = async (text, technician, lineUserId, replyToken, ses
 
   if (ABORT_KEYWORDS.includes(value)) {
     lineSession.clear(lineUserId);
-    return replyText(replyToken, 'ออกจากขั้นตอนยกเลิกงานแล้ว');
+    return replyText(replyToken, 'ออกจากขั้นตอนยกเลิกงานแล้ว', menuButtons(technician));
   }
 
   const { step, data } = session;
@@ -522,29 +616,29 @@ const handleCancelJobStep = async (text, technician, lineUserId, replyToken, ses
   if (step === 'srNumber') {
     const found = await findOrderForAction(value, technician, { verb: 'ยกเลิก' });
     if (found.notFound) {
-      return replyText(replyToken, `ไม่พบงานเลขที่ ${value} กรุณาลองใหม่`);
+      return replyText(replyToken, `ไม่พบงานเลขที่ ${value} กรุณาลองใหม่`, await orderButtons(technician, CANCELLABLE_STATUSES));
     }
     if (found.denied) {
       lineSession.clear(lineUserId);
-      return replyText(replyToken, found.denied);
+      return replyText(replyToken, found.denied, menuButtons(technician));
     }
     const { order, isOwner, isSupervisor } = found;
     if (!CANCELLABLE_STATUSES.includes(order.status)) {
       lineSession.clear(lineUserId);
-      return replyText(replyToken, `งาน ${value} มีสถานะ "${statusLabel(order.status)}" ไม่สามารถยกเลิกได้`);
+      return replyText(replyToken, `งาน ${value} มีสถานะ "${statusLabel(order.status)}" ไม่สามารถยกเลิกได้`, menuButtons(technician));
     }
     data.orderId = order.id;
     data.isOwner = isOwner;
     data.isSupervisor = isSupervisor;
     lineSession.set(lineUserId, { flow: 'cancelJob', step: 'reason', data });
-    return replyText(replyToken, `${orderSummaryLines(order)}\n\n${CANCEL_JOB_PROMPTS.reason}`);
+    return replyText(replyToken, `${orderSummaryLines(order)}\n\n${CANCEL_JOB_PROMPTS.reason}`, [STOP_BUTTON]);
   }
 
   // ขั้นตอนเหตุผล
   lineSession.clear(lineUserId);
   const order = await WorkOrder.findByPk(data.orderId, { include: [{ model: User, as: 'technician' }] });
   if (!order) {
-    return replyText(replyToken, 'ไม่พบงานนี้แล้ว (อาจถูกลบไปแล้ว)');
+    return replyText(replyToken, 'ไม่พบงานนี้แล้ว (อาจถูกลบไปแล้ว)', menuButtons(technician));
   }
   try {
     await cancelWorkOrder(order, {
@@ -552,22 +646,23 @@ const handleCancelJobStep = async (text, technician, lineUserId, replyToken, ses
       isOwnerCancelling: data.isOwner, isSupervisorCancelling: data.isSupervisor, actorLabel: technician.username
     });
   } catch (error) {
-    return replyText(replyToken, serviceErrorText(error));
+    return replyText(replyToken, serviceErrorText(error), menuButtons(technician));
   }
-  return replyText(replyToken, `ยกเลิกงาน ${order.srNumber} สำเร็จ`);
+  return replyText(replyToken, `ยกเลิกงาน ${order.srNumber} สำเร็จ`, menuButtons(technician));
 };
 
-const startActualSession = (lineUserId, replyToken) => {
+const startActualSession = async (technician, lineUserId, replyToken) => {
   lineSession.set(lineUserId, { flow: 'actual', step: 'srNumber', data: {} });
+  const buttons = await orderButtons(technician, ACTUAL_LOGGABLE_STATUSES);
   return replyText(replyToken,
-    `บันทึกงานจริง (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${ACTUAL_PROMPTS.srNumber}`);
+    `บันทึกงานจริง (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\n${ACTUAL_PROMPTS.srNumber}${pickOrderHint(buttons)}`, buttons);
 };
 
 const finishActualWork = async (lineUserId, technician, data, replyToken) => {
   lineSession.clear(lineUserId);
   const order = await WorkOrder.findByPk(data.orderId);
   if (!order) {
-    return replyText(replyToken, 'ไม่พบงานนี้แล้ว (อาจถูกลบไปแล้ว)');
+    return replyText(replyToken, 'ไม่พบงานนี้แล้ว (อาจถูกลบไปแล้ว)', menuButtons(technician));
   }
 
   try {
@@ -585,20 +680,23 @@ const finishActualWork = async (lineUserId, technician, data, replyToken) => {
       actorLabel: technician.username
     });
   } catch (error) {
-    return replyText(replyToken, serviceErrorText(error));
+    return replyText(replyToken, serviceErrorText(error), menuButtons(technician));
   }
 
   const statusLabel = order.status === 'completed' ? 'เสร็จสิ้น' : 'อนุมัติแล้ว (ยังไม่เสร็จ)';
   return replyText(replyToken,
-    `บันทึกงานจริง ${order.srNumber} สำเร็จ\nสถานะ: ${statusLabel}\nบันทึกนี้รอหัวหน้าตรวจรับ`);
+    `บันทึกงานจริง ${order.srNumber} สำเร็จ\nสถานะ: ${statusLabel}\nบันทึกนี้รอหัวหน้าตรวจรับ`, menuButtons(technician));
 };
+
+const REPAIR_BUTTONS = [messageAction('เสร็จแล้ว', '1'), messageAction('ยังไม่เสร็จ', '2'), STOP_BUTTON];
+const DELIVERY_BUTTONS = [messageAction('ส่งมอบแล้ว', '1'), messageAction('ยังไม่ส่งมอบ', '2'), STOP_BUTTON];
 
 const handleActualStep = async (text, technician, lineUserId, replyToken, session) => {
   const value = text.trim();
 
   if (ABORT_KEYWORDS.includes(value)) {
     lineSession.clear(lineUserId);
-    return replyText(replyToken, 'ยกเลิกการบันทึกงานจริงแล้ว');
+    return replyText(replyToken, 'ยกเลิกการบันทึกงานจริงแล้ว', menuButtons(technician));
   }
 
   const { step, data } = session;
@@ -606,17 +704,17 @@ const handleActualStep = async (text, technician, lineUserId, replyToken, sessio
   if (step === 'srNumber') {
     const found = await findOrderForAction(value, technician, { verb: 'บันทึก' });
     if (found.notFound) {
-      return replyText(replyToken, `ไม่พบงานเลขที่ ${value} กรุณาลองใหม่`);
+      return replyText(replyToken, `ไม่พบงานเลขที่ ${value} กรุณาลองใหม่`, await orderButtons(technician, ACTUAL_LOGGABLE_STATUSES));
     }
     if (found.denied) {
       lineSession.clear(lineUserId);
-      return replyText(replyToken, found.denied);
+      return replyText(replyToken, found.denied, menuButtons(technician));
     }
     const { order } = found;
     if (!ACTUAL_LOGGABLE_STATUSES.includes(order.status)) {
       lineSession.clear(lineUserId);
       return replyText(replyToken,
-        `งาน ${value} มีสถานะ "${statusLabel(order.status)}" ไม่สามารถบันทึกงานจริงได้ (ต้องเป็น "อนุมัติแล้ว" หรือ "ค้างเกินกำหนด")`);
+        `งาน ${value} มีสถานะ "${statusLabel(order.status)}" ไม่สามารถบันทึกงานจริงได้ (ต้องเป็น "อนุมัติแล้ว" หรือ "ค้างเกินกำหนด")`, menuButtons(technician));
     }
     data.orderId = order.id;
     data.workType = order.workType;
@@ -624,32 +722,39 @@ const handleActualStep = async (text, technician, lineUserId, replyToken, sessio
     data.plannedStartTime = order.plannedStartTime;
     data.plannedEndTime = order.plannedEndTime;
     lineSession.set(lineUserId, { flow: 'actual', step: 'actualDate', data });
-    return replyText(replyToken, `${orderSummaryLines(order)}\n\n${ACTUAL_PROMPTS.actualDate}`);
+    return replyText(replyToken, `${orderSummaryLines(order)}\n\n${ACTUAL_PROMPTS.actualDate}`, datePickerButtons());
   }
+
+  // หน้าเว็บเติมเวลาตามแผนไว้ให้ก่อนและไม่บังคับกรอก ที่นี่เลยให้กดข้ามเพื่อใช้เวลาตามแผนได้
+  const actualTimeButtons = () => timePickerButtons(data.plannedStartTime && data.plannedEndTime ? 'ใช้เวลาตามแผน' : 'ไม่ระบุเวลา');
 
   if (step === 'actualDate') {
     const date = parseThaiDate(value);
     if (!date) {
-      return replyText(replyToken, 'รูปแบบวันที่ไม่ถูกต้อง ลองใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026');
+      return replyText(replyToken, 'รูปแบบวันที่ไม่ถูกต้อง ลองใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026', datePickerButtons());
     }
     data.actualDate = date;
     lineSession.set(lineUserId, { flow: 'actual', step: 'actualTime', data });
-    // หน้าเว็บเติมเวลาตามแผนไว้ให้ก่อนและไม่บังคับกรอก ที่นี่เลยให้พิมพ์ข้ามเพื่อใช้เวลาตามแผนได้
     const plannedTime = data.plannedStartTime && data.plannedEndTime
       ? `${data.plannedStartTime}-${data.plannedEndTime}` : null;
     return replyText(replyToken, plannedTime
       ? `${ACTUAL_PROMPTS.actualTime}\nเวลาตามแผน: ${plannedTime}\n(พิมพ์ ข้าม เพื่อใช้เวลาตามแผน)`
-      : `${ACTUAL_PROMPTS.actualTime}\n(พิมพ์ ข้าม ถ้าไม่ระบุเวลา)`);
+      : `${ACTUAL_PROMPTS.actualTime}\n(พิมพ์ ข้าม ถ้าไม่ระบุเวลา)`, actualTimeButtons());
   }
 
   if (step === 'actualTime') {
     if (isSkip(value)) {
+      delete data.pendingStartTime;
       data.actualStartTime = data.plannedStartTime || '';
       data.actualEndTime = data.plannedEndTime || '';
     } else {
-      const range = parseTimeRange(value);
+      const { range, reply } = readTimeInput(value, data);
+      if (reply) {
+        lineSession.set(lineUserId, { flow: 'actual', step: 'actualTime', data });
+        return replyText(replyToken, reply.text, reply.buttons);
+      }
       if (!range) {
-        return replyText(replyToken, 'รูปแบบเวลาไม่ถูกต้อง กรุณาระบุ (HH:MM-HH:MM) เช่น 09:00-12:00 โดยเวลาจบต้องหลังเวลาเริ่ม');
+        return replyText(replyToken, 'รูปแบบเวลาไม่ถูกต้อง กรุณาระบุ (HH:MM-HH:MM) เช่น 09:00-12:00 โดยเวลาจบต้องหลังเวลาเริ่ม', actualTimeButtons());
       }
       data.actualStartTime = range.start;
       data.actualEndTime = range.end;
@@ -661,24 +766,25 @@ const handleActualStep = async (text, technician, lineUserId, replyToken, sessio
     const prompt = data.customerLocation
       ? `${ACTUAL_PROMPTS.actualLocation}\nค่าปัจจุบัน: ${data.customerLocation}\n(พิมพ์ ข้าม เพื่อใช้ค่าเดิม หรือพิมพ์สถานที่ใหม่)`
       : ACTUAL_PROMPTS.actualLocation;
-    return replyText(replyToken, prompt);
+    const buttons = data.customerLocation ? [messageAction('ใช้สถานที่เดิม', SKIP_TEXT), STOP_BUTTON] : [STOP_BUTTON];
+    return replyText(replyToken, prompt, buttons);
   }
 
   if (step === 'actualLocation') {
     data.actualLocation = (isSkip(value) && data.customerLocation) ? data.customerLocation : value;
     lineSession.set(lineUserId, { flow: 'actual', step: 'actualDescription', data });
-    return replyText(replyToken, ACTUAL_PROMPTS.actualDescription);
+    return replyText(replyToken, ACTUAL_PROMPTS.actualDescription, [STOP_BUTTON]);
   }
 
   if (step === 'actualDescription') {
     data.actualDescription = value;
     if (isRepairType(data.workType)) {
       lineSession.set(lineUserId, { flow: 'actual', step: 'repairCompleted', data });
-      return replyText(replyToken, ACTUAL_PROMPTS.repairCompleted);
+      return replyText(replyToken, ACTUAL_PROMPTS.repairCompleted, REPAIR_BUTTONS);
     }
     if (isInstallationType(data.workType)) {
       lineSession.set(lineUserId, { flow: 'actual', step: 'installationDelivered', data });
-      return replyText(replyToken, ACTUAL_PROMPTS.installationDelivered);
+      return replyText(replyToken, ACTUAL_PROMPTS.installationDelivered, DELIVERY_BUTTONS);
     }
     return finishActualWork(lineUserId, technician, data, replyToken);
   }
@@ -691,9 +797,9 @@ const handleActualStep = async (text, technician, lineUserId, replyToken, sessio
     if (value === '2') {
       data.repairCompleted = false;
       lineSession.set(lineUserId, { flow: 'actual', step: 'repairIncompleteReason', data });
-      return replyText(replyToken, ACTUAL_PROMPTS.repairIncompleteReason);
+      return replyText(replyToken, ACTUAL_PROMPTS.repairIncompleteReason, [STOP_BUTTON]);
     }
-    return replyText(replyToken, `เลือกไม่ถูกต้อง กรุณาพิมพ์ 1 หรือ 2\n\n${ACTUAL_PROMPTS.repairCompleted}`);
+    return replyText(replyToken, `เลือกไม่ถูกต้อง กรุณาพิมพ์ 1 หรือ 2\n\n${ACTUAL_PROMPTS.repairCompleted}`, REPAIR_BUTTONS);
   }
 
   if (step === 'repairIncompleteReason') {
@@ -707,7 +813,7 @@ const handleActualStep = async (text, technician, lineUserId, replyToken, sessio
   } else if (value === '2') {
     data.installationDelivered = false;
   } else {
-    return replyText(replyToken, `เลือกไม่ถูกต้อง กรุณาพิมพ์ 1 หรือ 2\n\n${ACTUAL_PROMPTS.installationDelivered}`);
+    return replyText(replyToken, `เลือกไม่ถูกต้อง กรุณาพิมพ์ 1 หรือ 2\n\n${ACTUAL_PROMPTS.installationDelivered}`, DELIVERY_BUTTONS);
   }
   return finishActualWork(lineUserId, technician, data, replyToken);
 };
@@ -739,9 +845,29 @@ const handleApprove = async (text, approver, replyToken) => {
       approvedById: approver.id, approvedByName: approver.fullName, approvalNote, actorLabel: `${approver.username} (LINE)`
     });
   } catch (error) {
-    return replyText(replyToken, serviceErrorText(error));
+    return replyText(replyToken, serviceErrorText(error), menuButtons(approver));
   }
-  return replyText(replyToken, `อนุมัติงาน ${srNumber} สำเร็จ\nลูกค้า: ${order.customerName}`);
+  return replyText(replyToken, `อนุมัติงาน ${srNumber} สำเร็จ\nลูกค้า: ${order.customerName}`, menuButtons(approver));
+};
+
+const CANCEL_CONFIRM_BUTTON = postbackAction('ไม่ใช่', 'action=cancelConfirm', 'ไม่ใช่');
+
+// กดเลือกงานจากรายการรออนุมัติ จะแสดงรายละเอียดให้ดูก่อน แล้วต้องกดยืนยันอีกครั้งถึงจะอนุมัติ
+// กันหัวหน้ากดผิดงาน ส่วนการพิมพ์อนุมัติเองยังอนุมัติทันทีเหมือนเดิม
+const askApproveConfirm = async (srNumber, supervisor, replyToken) => {
+  if (!isSupervisorRole(supervisor.role)) return replyText(replyToken, SUPERVISOR_ONLY_TEXT);
+  const found = await findOrderForAction(srNumber, supervisor, { verb: 'อนุมัติ' });
+  if (found.notFound) return replyText(replyToken, `ไม่พบงานเลขที่ ${srNumber}`, menuButtons(supervisor));
+  if (found.denied) return replyText(replyToken, found.denied, menuButtons(supervisor));
+  const { order } = found;
+  if (order.status !== 'pending_approval') {
+    return replyText(replyToken, `งาน ${srNumber} ไม่ได้อยู่ในสถานะรออนุมัติ (สถานะปัจจุบัน: ${statusLabel(order.status)})`, menuButtons(supervisor));
+  }
+  const time = order.plannedStartTime && order.plannedEndTime ? ` ${order.plannedStartTime}-${order.plannedEndTime}` : '';
+  return replyText(replyToken,
+    `${orderSummaryLines(order)}\nประเภทงาน: ${order.workType}\nวันที่: ${formatThaiDate(order.plannedDate)}${time}\n` +
+    `ช่าง: ${order.technician?.fullName || '-'}\n\nยืนยันอนุมัติงานนี้?`,
+    [postbackAction('✅ ยืนยันอนุมัติ', `action=approve&sr=${srNumber}`, `ยืนยันอนุมัติ ${srNumber}`), CANCEL_CONFIRM_BUTTON]);
 };
 
 // ตรวจรับบันทึกงานจริงใน LINE ใช้กฎเดียวกับหน้าเว็บ หัวหน้าภาคใต้ทำได้แค่งานภาคใต้
@@ -751,7 +877,7 @@ const PENDING_VERIFY_LIST_LIMIT = 20;
 
 const REJECT_PROMPTS = {
   plannedDate: 'วันที่นัดงานใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026',
-  plannedTime: 'เวลา (HH:MM-HH:MM) เช่น 09:00-12:00',
+  plannedTime: 'เวลา (HH:MM-HH:MM) เช่น 09:00-12:00\nหรือกดเลือกเวลาเริ่มจากปุ่มด้านล่าง',
   description: 'รายละเอียด / อาการที่แจ้ง'
 };
 
@@ -815,10 +941,13 @@ const handlePendingVerifyList = async (supervisor, replyToken) => {
     include: [technicianIncludeFor(supervisor)],
     order: [['plannedDate', 'ASC']]
   });
-  const lines = orders.flatMap((order) => pendingLogIndexes(order).map((index) =>
-    `${order.srNumber} #${index + 1} ${order.customerName} (${order.technician?.fullName || '-'})`));
-  if (lines.length === 0) return replyText(replyToken, 'ไม่มีบันทึกงานจริงที่รอตรวจรับ');
-  return replyText(replyToken, listReply('รอตรวจรับ', lines));
+  const pendingLogs = orders.flatMap((order) => pendingLogIndexes(order).map((index) => ({ order, index })));
+  if (pendingLogs.length === 0) return replyText(replyToken, 'ไม่มีบันทึกงานจริงที่รอตรวจรับ', menuButtons(supervisor));
+  const lines = pendingLogs.map(({ order, index }) =>
+    `${order.srNumber} #${index + 1} ${order.customerName} (${order.technician?.fullName || '-'})`);
+  const buttons = pendingLogs.map(({ order, index }) => postbackAction(
+    `${order.srNumber} #${index + 1}`, `action=askVerify&sr=${order.srNumber}&n=${index + 1}`, `${order.srNumber} #${index + 1}`));
+  return replyText(replyToken, `${listReply('รอตรวจรับ', lines)}\n\nกดเลือกรายการด้านล่างเพื่อตรวจรับ`, buttons);
 };
 
 // งานที่รออนุมัติแผน รวมงานที่ถูกเลื่อนแล้วกลับมารออนุมัติใหม่
@@ -829,30 +958,42 @@ const handlePendingApprovalList = async (supervisor, replyToken) => {
     include: [technicianIncludeFor(supervisor)],
     order: [['plannedDate', 'ASC']]
   });
-  if (orders.length === 0) return replyText(replyToken, 'ไม่มีงานรออนุมัติ');
+  if (orders.length === 0) return replyText(replyToken, 'ไม่มีงานรออนุมัติ', menuButtons(supervisor));
   const lines = orders.map((order) =>
     `${order.srNumber} ${order.workType} ${order.customerName} (${order.technician?.fullName || '-'}) ${formatThaiDate(order.plannedDate)}`);
-  return replyText(replyToken, listReply('รออนุมัติ', lines));
+  const buttons = orders.map((order) => postbackAction(order.srNumber, `action=askApprove&sr=${order.srNumber}`, order.srNumber));
+  return replyText(replyToken, `${listReply('รออนุมัติ', lines)}\n\nกดเลือกงานด้านล่างเพื่ออนุมัติ`, buttons);
 };
 
 const handleVerify = async (text, supervisor, replyToken) => {
   const found = await findLogForVerify(text, VERIFY_KEYWORD, supervisor, 'ตรวจรับ');
-  if (found.reply) return replyText(replyToken, found.reply);
+  if (found.reply) return replyText(replyToken, found.reply, menuButtons(supervisor));
   const { order, index } = found;
   try {
     await verifyActualLog(order, index, {
       verifiedById: supervisor.id, verifiedByName: supervisor.fullName, actorLabel: `${supervisor.username} (LINE)`
     });
   } catch (error) {
-    return replyText(replyToken, serviceErrorText(error));
+    return replyText(replyToken, serviceErrorText(error), menuButtons(supervisor));
   }
-  return replyText(replyToken, `ตรวจรับ ${order.srNumber} Actual #${index + 1} สำเร็จ`);
+  return replyText(replyToken, `ตรวจรับ ${order.srNumber} Actual #${index + 1} สำเร็จ`, menuButtons(supervisor));
+};
+
+// กดเลือกรายการจากรอตรวจรับ จะแสดงรายละเอียดก่อน แล้วต้องกดยืนยันอีกครั้งถึงจะตรวจรับ
+const askVerifyConfirm = async (srNumber, sequence, supervisor, replyToken) => {
+  const found = await findLogForVerify(`ตรวจรับ ${srNumber} ${sequence}`, VERIFY_KEYWORD, supervisor, 'ตรวจรับ');
+  if (found.reply) return replyText(replyToken, found.reply, menuButtons(supervisor));
+  const { order, index } = found;
+  return replyText(replyToken,
+    `${orderSummaryLines(order)}\nช่าง: ${order.technician?.fullName || '-'}\n${actualLogLine(order, index)}\n\nยืนยันตรวจรับรายการนี้?`,
+    [postbackAction('✅ ยืนยันตรวจรับ', `action=verify&sr=${srNumber}&n=${index + 1}`, `ยืนยันตรวจรับ ${srNumber} #${index + 1}`),
+      CANCEL_CONFIRM_BUTTON]);
 };
 
 // เริ่มขั้นตอนไม่ผ่าน ถามวันที่ เวลา และรายละเอียดทีละขั้นเหมือนหน้าต่างไม่ผ่านในเว็บ
 const startRejectSession = async (text, supervisor, lineUserId, replyToken) => {
   const found = await findLogForVerify(text, REJECT_KEYWORD, supervisor, 'ไม่ผ่าน');
-  if (found.reply) return replyText(replyToken, found.reply);
+  if (found.reply) return replyText(replyToken, found.reply, menuButtons(supervisor));
   const { order, index } = found;
   lineSession.set(lineUserId, {
     flow: 'reject', step: 'plannedDate',
@@ -860,7 +1001,7 @@ const startRejectSession = async (text, supervisor, lineUserId, replyToken) => {
   });
   return replyText(replyToken,
     `ไม่ผ่าน (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n${orderSummaryLines(order)}\n${actualLogLine(order, index)}\n\n` +
-    `ระบบจะสร้างงานใหม่ให้ช่างคนเดิม และงานนี้จะเปลี่ยนเป็นเสร็จสิ้น\n\n${REJECT_PROMPTS.plannedDate}`);
+    `ระบบจะสร้างงานใหม่ให้ช่างคนเดิม และงานนี้จะเปลี่ยนเป็นเสร็จสิ้น\n\n${REJECT_PROMPTS.plannedDate}`, datePickerButtons());
 };
 
 const handleRejectStep = async (text, supervisor, lineUserId, replyToken, session) => {
@@ -868,15 +1009,16 @@ const handleRejectStep = async (text, supervisor, lineUserId, replyToken, sessio
 
   if (ABORT_KEYWORDS.includes(value)) {
     lineSession.clear(lineUserId);
-    return replyText(replyToken, 'ยกเลิกการไม่ผ่านแล้ว บันทึกงานจริงยังรอตรวจรับเหมือนเดิม');
+    return replyText(replyToken, 'ยกเลิกการไม่ผ่านแล้ว บันทึกงานจริงยังรอตรวจรับเหมือนเดิม', menuButtons(supervisor));
   }
 
   const { step, data } = session;
+  const rejectTimeButtons = () => timePickerButtons(data.plannedStartTime && data.plannedEndTime ? 'ใช้เวลาเดิม' : 'ไม่ระบุเวลา');
 
   if (step === 'plannedDate') {
     const date = parseThaiDate(value);
     if (!date) {
-      return replyText(replyToken, 'รูปแบบวันที่ไม่ถูกต้อง ลองใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026');
+      return replyText(replyToken, 'รูปแบบวันที่ไม่ถูกต้อง ลองใหม่ (วว/ดด/ปปปป) เช่น 20/09/2026', datePickerButtons());
     }
     data.plannedDate = date;
     lineSession.set(lineUserId, { flow: 'reject', step: 'plannedTime', data });
@@ -884,31 +1026,37 @@ const handleRejectStep = async (text, supervisor, lineUserId, replyToken, sessio
     const originalTime = data.plannedStartTime && data.plannedEndTime ? `${data.plannedStartTime}-${data.plannedEndTime}` : null;
     return replyText(replyToken, originalTime
       ? `${REJECT_PROMPTS.plannedTime}\nเวลาของงานเดิม: ${originalTime}\n(พิมพ์ ข้าม เพื่อใช้เวลาเดิม)`
-      : `${REJECT_PROMPTS.plannedTime}\n(พิมพ์ ข้าม ถ้าไม่ระบุเวลา)`);
+      : `${REJECT_PROMPTS.plannedTime}\n(พิมพ์ ข้าม ถ้าไม่ระบุเวลา)`, rejectTimeButtons());
   }
 
   if (step === 'plannedTime') {
-    if (!isSkip(value)) {
-      const range = parseTimeRange(value);
+    if (isSkip(value)) {
+      delete data.pendingStartTime;
+    } else {
+      const { range, reply } = readTimeInput(value, data);
+      if (reply) {
+        lineSession.set(lineUserId, { flow: 'reject', step: 'plannedTime', data });
+        return replyText(replyToken, reply.text, reply.buttons);
+      }
       if (!range) {
-        return replyText(replyToken, 'รูปแบบเวลาไม่ถูกต้อง ลองใหม่ (HH:MM-HH:MM) เช่น 09:00-12:00 หรือพิมพ์ ข้าม');
+        return replyText(replyToken, 'รูปแบบเวลาไม่ถูกต้อง ลองใหม่ (HH:MM-HH:MM) เช่น 09:00-12:00 หรือพิมพ์ ข้าม', rejectTimeButtons());
       }
       data.plannedStartTime = range.start;
       data.plannedEndTime = range.end;
     }
     lineSession.set(lineUserId, { flow: 'reject', step: 'description', data });
-    return replyText(replyToken, REJECT_PROMPTS.description);
+    return replyText(replyToken, REJECT_PROMPTS.description, [STOP_BUTTON]);
   }
 
   // ขั้นตอนรายละเอียด
-  if (!value) return replyText(replyToken, REJECT_PROMPTS.description);
+  if (!value) return replyText(replyToken, REJECT_PROMPTS.description, [STOP_BUTTON]);
   lineSession.clear(lineUserId);
   const order = await WorkOrder.findByPk(data.orderId, { include: [{ model: User, as: 'technician' }] });
   if (!order) {
-    return replyText(replyToken, 'ไม่พบงานนี้แล้ว (อาจถูกลบไปแล้ว)');
+    return replyText(replyToken, 'ไม่พบงานนี้แล้ว (อาจถูกลบไปแล้ว)', menuButtons(supervisor));
   }
   // เช็คสิทธิ์ซ้ำตอนจบ เพราะระหว่างถามทีละขั้นอาจมีคนเปลี่ยนแปลงงานไปแล้ว
-  if (isBlockedByRegion(supervisor, order)) return replyText(replyToken, REGION_DENIED_TEXT);
+  if (isBlockedByRegion(supervisor, order)) return replyText(replyToken, REGION_DENIED_TEXT, menuButtons(supervisor));
 
   let followUp;
   try {
@@ -917,12 +1065,12 @@ const handleRejectStep = async (text, supervisor, lineUserId, replyToken, sessio
       description: value, verifiedById: supervisor.id, verifiedByName: supervisor.fullName, actorLabel: `${supervisor.username} (LINE)`
     }));
   } catch (error) {
-    return replyText(replyToken, serviceErrorText(error));
+    return replyText(replyToken, serviceErrorText(error), menuButtons(supervisor));
   }
   const time = followUp.plannedStartTime && followUp.plannedEndTime ? `\nเวลา: ${followUp.plannedStartTime}-${followUp.plannedEndTime}` : '';
   return replyText(replyToken,
     `ไม่ผ่าน ${order.srNumber} Actual #${data.logIndex + 1}\nงาน ${order.srNumber} เปลี่ยนเป็นเสร็จสิ้น\n\n` +
-    `สร้างงานใหม่ ${followUp.srNumber} สำเร็จ\nวันที่: ${formatThaiDate(followUp.plannedDate)}${time}\nสถานะ: อนุมัติแล้ว`);
+    `สร้างงานใหม่ ${followUp.srNumber} สำเร็จ\nวันที่: ${formatThaiDate(followUp.plannedDate)}${time}\nสถานะ: อนุมัติแล้ว`, menuButtons(supervisor));
 };
 
 const LINE_CONTENT_URL = (messageId) => `https://api-data.line.me/v2/bot/message/${messageId}/content`;
@@ -940,10 +1088,15 @@ const downloadLineImage = async (messageId) => {
   return Buffer.from(await res.arrayBuffer());
 };
 
-const startPhotoSession = (lineUserId, replyToken) => {
+// แนบรูปได้ทุกงานที่ยังไม่ถูกยกเลิก เรียงงานล่าสุดก่อนเพราะมักส่งรูปของงานที่เพิ่งทำ
+const photoOrderButtons = (technician) => orderButtons(technician, { [Op.ne]: 'cancelled' }, 'DESC');
+const PHOTO_DONE_BUTTONS = ['จบ', STOP_BUTTON];
+
+const startPhotoSession = async (technician, lineUserId, replyToken) => {
   lineSession.set(lineUserId, { flow: 'photo', step: 'srNumber', data: {} });
+  const buttons = await photoOrderButtons(technician);
   return replyText(replyToken,
-    `ส่งรูปหน้างาน (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\nพิมพ์เลขที่งานที่จะแนบรูป เช่น SR-202609-0034`);
+    `ส่งรูปหน้างาน (พิมพ์ "หยุด" เพื่อหยุดได้ทุกเมื่อ)\n\nพิมพ์เลขที่งานที่จะแนบรูป เช่น SR-202609-0034${pickOrderHint(buttons)}`, buttons);
 };
 
 // จัดการข้อความตัวอักษรระหว่างอยู่ใน flow ส่งรูป ทั้งขั้นหา srNumber และคำว่าจบหรือเสร็จ
@@ -953,7 +1106,7 @@ const handlePhotoTextStep = async (text, technician, lineUserId, replyToken, ses
 
   if (ABORT_KEYWORDS.includes(value)) {
     lineSession.clear(lineUserId);
-    return replyText(replyToken, 'ยกเลิกการส่งรูปแล้ว');
+    return replyText(replyToken, 'ยกเลิกการส่งรูปแล้ว', menuButtons(technician));
   }
 
   const { step, data } = session;
@@ -961,21 +1114,21 @@ const handlePhotoTextStep = async (text, technician, lineUserId, replyToken, ses
   if (step === 'srNumber') {
     const found = await findOrderForAction(value, technician, { verb: 'แนบรูป' });
     if (found.notFound) {
-      return replyText(replyToken, `ไม่พบงานเลขที่ ${value} กรุณาลองใหม่`);
+      return replyText(replyToken, `ไม่พบงานเลขที่ ${value} กรุณาลองใหม่`, await photoOrderButtons(technician));
     }
     if (found.denied) {
       lineSession.clear(lineUserId);
-      return replyText(replyToken, found.denied);
+      return replyText(replyToken, found.denied, menuButtons(technician));
     }
     const { order } = found;
     if (order.status === 'cancelled') {
       lineSession.clear(lineUserId);
-      return replyText(replyToken, `งาน ${value} ถูกยกเลิกแล้ว ไม่สามารถแนบรูปได้`);
+      return replyText(replyToken, `งาน ${value} ถูกยกเลิกแล้ว ไม่สามารถแนบรูปได้`, menuButtons(technician));
     }
     data.orderId = order.id;
     data.count = 0;
     lineSession.set(lineUserId, { flow: 'photo', step: 'awaitingPhoto', data });
-    return replyText(replyToken, `${orderSummaryLines(order)}\n\nส่งรูปมาได้เลยครับ (ส่งได้หลายรูป พิมพ์ "จบ" เมื่อเสร็จ)`);
+    return replyText(replyToken, `${orderSummaryLines(order)}\n\nส่งรูปมาได้เลยครับ (ส่งได้หลายรูป พิมพ์ "จบ" เมื่อเสร็จ)`, [STOP_BUTTON]);
   }
 
   // ขั้นตอนรอรับรูป แต่ได้ข้อความแทนรูปภาพ
@@ -983,9 +1136,9 @@ const handlePhotoTextStep = async (text, technician, lineUserId, replyToken, ses
     lineSession.clear(lineUserId);
     return replyText(replyToken, data.count > 0
       ? `แนบรูปสำเร็จ ${data.count} รูป`
-      : 'ยังไม่ได้แนบรูปเลยครับ ส่งรูปมาได้เลย หรือพิมพ์ "หยุด" เพื่อยกเลิก');
+      : 'ยังไม่ได้แนบรูปเลยครับ ส่งรูปมาได้เลย หรือพิมพ์ "หยุด" เพื่อยกเลิก', menuButtons(technician));
   }
-  return replyText(replyToken, 'ส่งรูปภาพมาได้เลยครับ หรือพิมพ์ "จบ" เมื่อเสร็จ');
+  return replyText(replyToken, 'ส่งรูปภาพมาได้เลยครับ หรือพิมพ์ "จบ" เมื่อเสร็จ', PHOTO_DONE_BUTTONS);
 };
 
 // จัดการข้อความรูปภาพที่เข้ามาตอนอยู่ขั้น awaitingPhoto จงใจไม่เคลียร์ session ถ้า error
@@ -1020,10 +1173,146 @@ const handlePhotoImage = async (messageId, technician, lineUserId, replyToken, s
   data.count += 1;
   if (data.count >= MAX_PHOTOS_PER_SESSION) {
     lineSession.clear(lineUserId);
-    return replyText(replyToken, `แนบรูปสำเร็จ ${data.count} รูป (ครบจำนวนสูงสุดต่อครั้งแล้ว)`);
+    return replyText(replyToken, `แนบรูปสำเร็จ ${data.count} รูป (ครบจำนวนสูงสุดต่อครั้งแล้ว)`, menuButtons(technician));
   }
   lineSession.set(lineUserId, { flow: 'photo', step: 'awaitingPhoto', data });
-  return replyText(replyToken, `รับรูปแล้ว (${data.count}) ส่งต่อได้อีก หรือพิมพ์ "จบ"`);
+  return replyText(replyToken, `รับรูปแล้ว (${data.count}) ส่งต่อได้อีก หรือพิมพ์ "จบ"`, PHOTO_DONE_BUTTONS);
+};
+
+// จัดการข้อความตัวอักษร ทั้งที่ช่างพิมพ์เอง และที่แปลงมาจากปฏิทินหรือนาฬิกาของ LINE
+const handleTextMessage = async (text, lineUserId, replyToken) => {
+  if (text === 'login') {
+    logger.info(`LINE webhook: starting login session for lineUserId=${lineUserId}`);
+    return startLoginSession(lineUserId, replyToken);
+  }
+
+  if (/^login\s+\S+\s+\S+/i.test(text)) {
+    return handleLinkAccount(text, lineUserId, replyToken);
+  }
+
+  const loginSession = lineSession.get(lineUserId);
+  if (loginSession && loginSession.flow === 'login') {
+    logger.info(`LINE webhook: handling login step "${loginSession.step}" for lineUserId=${lineUserId}`);
+    return handleLoginStep(text, lineUserId, replyToken, loginSession);
+  }
+
+  const technician = await User.findOne({ where: { lineUserId } });
+  if (!technician) {
+    logger.info(`LINE webhook: no technician linked to lineUserId=${lineUserId}`);
+    return replyText(replyToken, LINK_HELP_TEXT);
+  }
+
+  const session = lineSession.get(lineUserId);
+  if (session && session.flow === 'addJob') {
+    logger.info(`LINE webhook: handling add-job step "${session.step}" from ${technician.username}`);
+    return handleAddJobStep(text, technician, lineUserId, replyToken, session);
+  }
+  if (session && session.flow === 'reschedule') {
+    logger.info(`LINE webhook: handling reschedule step "${session.step}" from ${technician.username}`);
+    return handleRescheduleStep(text, technician, lineUserId, replyToken, session);
+  }
+  if (session && session.flow === 'cancelJob') {
+    logger.info(`LINE webhook: handling cancel-job step "${session.step}" from ${technician.username}`);
+    return handleCancelJobStep(text, technician, lineUserId, replyToken, session);
+  }
+  if (session && session.flow === 'actual') {
+    logger.info(`LINE webhook: handling actual-work step "${session.step}" from ${technician.username}`);
+    return handleActualStep(text, technician, lineUserId, replyToken, session);
+  }
+  if (session && session.flow === 'photo') {
+    logger.info(`LINE webhook: handling photo-attach step "${session.step}" from ${technician.username}`);
+    return handlePhotoTextStep(text, technician, lineUserId, replyToken, session);
+  }
+  if (session && session.flow === 'reject') {
+    logger.info(`LINE webhook: handling reject step "${session.step}" from ${technician.username}`);
+    return handleRejectStep(text, technician, lineUserId, replyToken, session);
+  }
+
+  if (text === 'เพิ่มงาน') {
+    logger.info(`LINE webhook: starting add-job session for ${technician.username}`);
+    return startAddJobSession(lineUserId, replyToken);
+  }
+  if (text === 'เลื่อนงาน') {
+    logger.info(`LINE webhook: starting reschedule session for ${technician.username}`);
+    return startRescheduleSession(technician, lineUserId, replyToken);
+  }
+  if (text === 'ยกเลิกงาน') {
+    logger.info(`LINE webhook: starting cancel-job session for ${technician.username}`);
+    return startCancelJobSession(technician, lineUserId, replyToken);
+  }
+  if (text === 'บันทึกงานจริง') {
+    logger.info(`LINE webhook: starting actual-work session for ${technician.username}`);
+    return startActualSession(technician, lineUserId, replyToken);
+  }
+  if (text === 'ส่งรูป') {
+    logger.info(`LINE webhook: starting photo-attach session for ${technician.username}`);
+    return startPhotoSession(technician, lineUserId, replyToken);
+  }
+  if (isAddJobMessage(text)) {
+    logger.info(`LINE webhook: handling one-shot add-job message from ${technician.username}`);
+    return handleAddJob(text, technician, replyToken);
+  }
+  if (text === 'รออนุมัติ') {
+    logger.info(`LINE webhook: listing pending approval for ${technician.username}`);
+    return handlePendingApprovalList(technician, replyToken);
+  }
+  if (text === 'รอตรวจรับ') {
+    logger.info(`LINE webhook: listing pending verification for ${technician.username}`);
+    return handlePendingVerifyList(technician, replyToken);
+  }
+  if (VERIFY_KEYWORD.test(text)) {
+    logger.info(`LINE webhook: handling verify message from ${technician.username}`);
+    return handleVerify(text, technician, replyToken);
+  }
+  if (REJECT_KEYWORD.test(text)) {
+    logger.info(`LINE webhook: starting reject session for ${technician.username}`);
+    return startRejectSession(text, technician, lineUserId, replyToken);
+  }
+  if (isApproveMessage(text)) {
+    logger.info(`LINE webhook: handling approve message from ${technician.username}`);
+    return handleApprove(text, technician, replyToken);
+  }
+
+  logger.info(`LINE webhook: message from ${technician.username} did not match add-job format, sending help text`);
+  const roleHelp = isSupervisorRole(technician.role) ? `\n\n${APPROVE_HELP_TEXT}` : '';
+  return replyText(replyToken, `${HELP_TEXT}${roleHelp}\n\n${LOGIN_SWITCH_TEXT}`, menuButtons(technician));
+};
+
+// แปลงวันที่จากปฏิทินของ LINE ซึ่งเป็น ปปปป-ดด-วว ให้เป็น วว/ดด/ปปปป แบบที่ช่างพิมพ์
+const pickerValueToText = (params) => {
+  if (params?.date) {
+    const [year, month, day] = params.date.split('-');
+    return `${day}/${month}/${year}`;
+  }
+  return params?.time || null;
+};
+
+// ปุ่มที่ส่งข้อมูลกลับมาโดยตรง มีทั้งปฏิทินและนาฬิกา กับปุ่มยืนยันของหัวหน้า
+const handlePostback = async (event) => {
+  const lineUserId = event.source.userId;
+  const { replyToken } = event;
+  const params = new URLSearchParams(event.postback.data);
+  logger.info(`LINE webhook postback: data=${event.postback.data} params=${JSON.stringify(event.postback.params || {})}`);
+
+  if (params.has('pick')) {
+    const text = pickerValueToText(event.postback.params);
+    if (text) return handleTextMessage(text, lineUserId, replyToken);
+    return undefined;
+  }
+
+  const user = await User.findOne({ where: { lineUserId } });
+  if (!user) return replyText(replyToken, LINK_HELP_TEXT);
+
+  const srNumber = params.get('sr');
+  const sequence = params.get('n');
+  switch (params.get('action')) {
+    case 'askApprove': return askApproveConfirm(srNumber, user, replyToken);
+    case 'approve': return handleApprove(`อนุมัติ ${srNumber}`, user, replyToken);
+    case 'askVerify': return askVerifyConfirm(srNumber, sequence, user, replyToken);
+    case 'verify': return handleVerify(`ตรวจรับ ${srNumber} ${sequence}`, user, replyToken);
+    case 'cancelConfirm': return replyText(replyToken, 'ยกเลิกแล้ว', menuButtons(user));
+    default: return undefined;
+  }
 };
 
 router.post('/webhook', async (req, res) => {
@@ -1037,6 +1326,10 @@ router.post('/webhook', async (req, res) => {
   for (const event of events) {
     try {
       logger.info(`LINE webhook event: type=${event.type} messageType=${event.message?.type} text=${JSON.stringify(event.message?.text)}`);
+      if (event.type === 'postback') {
+        await handlePostback(event);
+        continue;
+      }
       if (event.type !== 'message') continue;
       const messageType = event.message.type;
       if (messageType !== 'text' && messageType !== 'image') continue;
@@ -1060,90 +1353,7 @@ router.post('/webhook', async (req, res) => {
         continue;
       }
 
-      const text = event.message.text.trim();
-
-      if (text === 'login') {
-        logger.info(`LINE webhook: starting login session for lineUserId=${lineUserId}`);
-        await startLoginSession(lineUserId, replyToken);
-        continue;
-      }
-
-      if (/^login\s+\S+\s+\S+/i.test(text)) {
-        await handleLinkAccount(text, lineUserId, replyToken);
-        continue;
-      }
-
-      const loginSession = lineSession.get(lineUserId);
-      if (loginSession && loginSession.flow === 'login') {
-        logger.info(`LINE webhook: handling login step "${loginSession.step}" for lineUserId=${lineUserId}`);
-        await handleLoginStep(text, lineUserId, replyToken, loginSession);
-        continue;
-      }
-
-      const technician = await User.findOne({ where: { lineUserId } });
-      if (!technician) {
-        logger.info(`LINE webhook: no technician linked to lineUserId=${lineUserId}`);
-        await replyText(replyToken, LINK_HELP_TEXT);
-        continue;
-      }
-
-      const session = lineSession.get(lineUserId);
-      if (session && session.flow === 'addJob') {
-        logger.info(`LINE webhook: handling add-job step "${session.step}" from ${technician.username}`);
-        await handleAddJobStep(text, technician, lineUserId, replyToken, session);
-      } else if (session && session.flow === 'reschedule') {
-        logger.info(`LINE webhook: handling reschedule step "${session.step}" from ${technician.username}`);
-        await handleRescheduleStep(text, technician, lineUserId, replyToken, session);
-      } else if (session && session.flow === 'cancelJob') {
-        logger.info(`LINE webhook: handling cancel-job step "${session.step}" from ${technician.username}`);
-        await handleCancelJobStep(text, technician, lineUserId, replyToken, session);
-      } else if (session && session.flow === 'actual') {
-        logger.info(`LINE webhook: handling actual-work step "${session.step}" from ${technician.username}`);
-        await handleActualStep(text, technician, lineUserId, replyToken, session);
-      } else if (session && session.flow === 'photo') {
-        logger.info(`LINE webhook: handling photo-attach step "${session.step}" from ${technician.username}`);
-        await handlePhotoTextStep(text, technician, lineUserId, replyToken, session);
-      } else if (session && session.flow === 'reject') {
-        logger.info(`LINE webhook: handling reject step "${session.step}" from ${technician.username}`);
-        await handleRejectStep(text, technician, lineUserId, replyToken, session);
-      } else if (text === 'เพิ่มงาน') {
-        logger.info(`LINE webhook: starting add-job session for ${technician.username}`);
-        await startAddJobSession(lineUserId, replyToken);
-      } else if (text === 'เลื่อนงาน') {
-        logger.info(`LINE webhook: starting reschedule session for ${technician.username}`);
-        await startRescheduleSession(lineUserId, replyToken);
-      } else if (text === 'ยกเลิกงาน') {
-        logger.info(`LINE webhook: starting cancel-job session for ${technician.username}`);
-        await startCancelJobSession(lineUserId, replyToken);
-      } else if (text === 'บันทึกงานจริง') {
-        logger.info(`LINE webhook: starting actual-work session for ${technician.username}`);
-        await startActualSession(lineUserId, replyToken);
-      } else if (text === 'ส่งรูป') {
-        logger.info(`LINE webhook: starting photo-attach session for ${technician.username}`);
-        await startPhotoSession(lineUserId, replyToken);
-      } else if (isAddJobMessage(text)) {
-        logger.info(`LINE webhook: handling one-shot add-job message from ${technician.username}`);
-        await handleAddJob(text, technician, replyToken);
-      } else if (text === 'รออนุมัติ') {
-        logger.info(`LINE webhook: listing pending approval for ${technician.username}`);
-        await handlePendingApprovalList(technician, replyToken);
-      } else if (text === 'รอตรวจรับ') {
-        logger.info(`LINE webhook: listing pending verification for ${technician.username}`);
-        await handlePendingVerifyList(technician, replyToken);
-      } else if (VERIFY_KEYWORD.test(text)) {
-        logger.info(`LINE webhook: handling verify message from ${technician.username}`);
-        await handleVerify(text, technician, replyToken);
-      } else if (REJECT_KEYWORD.test(text)) {
-        logger.info(`LINE webhook: starting reject session for ${technician.username}`);
-        await startRejectSession(text, technician, lineUserId, replyToken);
-      } else if (isApproveMessage(text)) {
-        logger.info(`LINE webhook: handling approve message from ${technician.username}`);
-        await handleApprove(text, technician, replyToken);
-      } else {
-        logger.info(`LINE webhook: message from ${technician.username} did not match add-job format, sending help text`);
-        const roleHelp = isSupervisorRole(technician.role) ? `\n\n${APPROVE_HELP_TEXT}` : '';
-        await replyText(replyToken, `${HELP_TEXT}${roleHelp}\n\n${LOGIN_SWITCH_TEXT}`);
-      }
+      await handleTextMessage(event.message.text.trim(), lineUserId, replyToken);
     } catch (error) {
       logger.error(`LINE webhook event error: ${error.message}\n${error.stack}`);
     }

@@ -13,6 +13,12 @@ import { Router } from '@angular/router';
   standalone: false,
   template: `
     <div class="cal-shell">
+      <button type="button" class="sidebar-toggle" *ngIf="!sidebarOpen"
+              (click)="sidebarOpen = true" [attr.aria-label]="i18n.t['sidebarOpen']" [title]="i18n.t['sidebarOpen']">
+        <app-icon name="clipboard" [size]="22"></app-icon>
+        <span class="fab-badge" *ngIf="sidebarAlertCount > 0">{{ sidebarAlertCount > 99 ? '99+' : sidebarAlertCount }}</span>
+      </button>
+
       <div class="toolbar">
         <div class="tabs">
           <button [class.active]="view === 'month'" (click)="setView('month')">{{ i18n.t['viewMonth'] }}</button>
@@ -70,7 +76,13 @@ import { Router } from '@angular/router';
       </div>
 
       <div class="body">
-        <aside class="sidebar" *ngIf="auth.isSupervisor && showAll">
+        <div class="sidebar-backdrop" *ngIf="sidebarOpen" (click)="sidebarOpen = false"></div>
+
+        <aside class="sidebar" [class.open]="sidebarOpen" *ngIf="auth.isSupervisor && showAll">
+          <div class="drawer-head">
+            <span>{{ i18n.t['sidebarOpen'] }}</span>
+            <button type="button" class="drawer-close" (click)="sidebarOpen = false" [attr.aria-label]="i18n.t['close']">×</button>
+          </div>
           <button type="button" class="sidebar-head collapsible" (click)="teamCollapsed = !teamCollapsed">
             <span class="mono">{{ i18n.t['team'] }}</span>
             <span class="collapsible-right">
@@ -139,7 +151,11 @@ import { Router } from '@angular/router';
           </div>
         </aside>
 
-        <aside class="sidebar" *ngIf="!(auth.isSupervisor && showAll)">
+        <aside class="sidebar" [class.open]="sidebarOpen" *ngIf="!(auth.isSupervisor && showAll)">
+          <div class="drawer-head">
+            <span>{{ i18n.t['sidebarOpen'] }}</span>
+            <button type="button" class="drawer-close" (click)="sidebarOpen = false" [attr.aria-label]="i18n.t['close']">×</button>
+          </div>
           <button type="button" class="sidebar-head collapsible" (click)="myOverdueCollapsed = !myOverdueCollapsed">
             <span class="mono tone-danger">{{ i18n.t['overdueAlert'] }}</span>
             <span class="collapsible-right">
@@ -241,13 +257,14 @@ import { Router } from '@angular/router';
                     <span class="tech-role mono" *ngIf="row.hoursLabel">{{ row.hoursLabel }}</span>
                   </span>
                 </div>
-                <div class="hours-track">
+                <div class="hours-track" [style.height.px]="trackHeight(row.laneCount)">
                   <div class="hour-line" *ngFor="let h of hours"></div>
-                  <div class="job-block" *ngFor="let order of row.orders" [ngClass]="statusClass(order.status)"
-                       [style.left]="blockLeft(order)" [style.width]="blockWidth(order)"
-                       (click)="viewOrder(order._id)">
-                    <div class="block-title">{{ order.customerName }} · {{ i18n.typeLabel(order.workType) }}</div>
-                    <div class="block-sub mono">{{ timeWindow(order) }} · {{ order.srNumber }}</div>
+                  <div class="job-block" *ngFor="let item of row.placed" [ngClass]="statusClass(item.order.status)"
+                       [style.left]="blockLeft(item.order)" [style.width]="blockWidth(item.order)"
+                       [style.top.px]="blockTop(item.lane)" [style.height.px]="laneBlockHeight"
+                       (click)="viewOrder(item.order._id)">
+                    <div class="block-title">{{ item.order.customerName }} · {{ i18n.typeLabel(item.order.workType) }}</div>
+                    <div class="block-sub mono">{{ timeWindow(item.order) }} · {{ item.order.srNumber }}</div>
                   </div>
                 </div>
               </div>
@@ -320,10 +337,11 @@ import { Router } from '@angular/router';
     .body { display: flex; flex: 1; min-height: 0; }
 
     .sidebar { width: 280px; flex: none; background: var(--surface); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+    .sidebar-toggle, .sidebar-backdrop, .drawer-head { display: none; }
     .sidebar-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 8px; flex: none; font-size: 10px; letter-spacing: 0.1em; color: var(--sub); }
     .sidebar-head .tone-danger { letter-spacing: normal; font-size: 12px; font-weight: 700; }
     .sidebar-head.collapsible { width: 100%; border: none; border-top: 1px solid var(--line2); background: transparent; font-family: inherit; cursor: pointer; }
-    .sidebar-head.collapsible:first-child { border-top: none; }
+    .sidebar-head.collapsible:first-of-type { border-top: none; }
     .sidebar-head.collapsible:hover .mono, .sidebar-head.collapsible:hover .tone-danger { text-decoration: underline; }
     .collapsible-right { display: flex; align-items: center; gap: 8px; }
     .collapse-caret { font-size: 12px; color: var(--sub); transition: transform 0.15s ease; }
@@ -405,7 +423,7 @@ import { Router } from '@angular/router';
     .hours-track { flex: 1; position: relative; height: 62px; }
     .hour-line { position: absolute; top: 0; bottom: 0; border-right: 1px solid var(--line2); }
     .day-row .hours-track { display: flex; }
-    .job-block { border-radius: var(--radius); position: absolute; top: 8px; bottom: 8px; background: var(--alt); border: 1px solid var(--line); border-left: 4px solid var(--sub); padding: 5px 8px; overflow: hidden; cursor: pointer; }
+    .job-block { border-radius: var(--radius); position: absolute; box-sizing: border-box; background: var(--alt); border: 1px solid var(--line); border-left: 4px solid var(--sub); padding: 5px 8px; overflow: hidden; cursor: pointer; }
     .job-block:hover { filter: brightness(1.06); }
     .block-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .block-sub { font-size: 11px; color: var(--sub); }
@@ -418,12 +436,52 @@ import { Router } from '@angular/router';
     .st-muted { border-left-color: #8d949c !important; background: var(--alt) !important; opacity: 0.65; text-decoration: line-through; }
 
     @media (max-width: 1024px) {
-      .sidebar { display: none; }
+      /* จอเล็กซ่อนแถบด้านซ้ายไว้นอกจอ กดปุ่มแล้วค่อยเลื่อนออกมาทับปฏิทิน */
+      .sidebar {
+        position: fixed; top: 0; bottom: 0; left: 0; z-index: 41; width: min(320px, 86vw);
+        border-right: 1px solid var(--line); box-shadow: 0 0 40px rgba(8, 9, 11, 0.35);
+        transform: translateX(-105%); visibility: hidden; transition: transform .22s ease, visibility .22s;
+      }
+      .sidebar.open { transform: none; visibility: visible; }
+      /* ในแถบเลื่อนทั้งแถบเป็นก้อนเดียว และเลื่อนสุดแล้วไม่ให้ไปเลื่อนหน้าด้านหลังต่อ */
+      .sidebar { overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+      .sidebar .tech-list, .sidebar .queue-list, .sidebar .overdue-list { flex: none; min-height: auto; overflow: visible; }
+      .sidebar-backdrop { display: block; position: fixed; inset: 0; z-index: 40; background: rgba(8, 9, 11, 0.55); animation: fadeIn .18s ease both; touch-action: none; }
+      .drawer-head {
+        position: sticky; top: 0; z-index: 1; background: var(--surface);
+        display: flex; align-items: center; justify-content: space-between; flex: none;
+        padding: 14px 12px 12px 16px; border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 700; color: var(--ink);
+      }
+      .drawer-close {
+        width: 44px; height: 44px; border-radius: var(--radius); border: 1px solid var(--line);
+        background: var(--surface); color: var(--sub); font-size: 22px; line-height: 1; cursor: pointer;
+      }
+      .drawer-close:hover { border-color: var(--accent); color: var(--accent); }
+      /* ปุ่มลอยสีน้ำเงินมุมซ้ายล่าง ถ้ามีงานค้างหรืองานรอจะมีจุดแดงพร้อมตัวเลข */
+      .sidebar-toggle {
+        display: grid; place-items: center; position: fixed; left: 16px; bottom: calc(24px + env(safe-area-inset-bottom)); z-index: 7;
+        width: 56px; height: 56px; border-radius: 50%; border: 1px solid var(--accent);
+        background: var(--accent); color: #fff; cursor: pointer;
+        box-shadow: 0 8px 24px rgba(37, 99, 235, 0.35); transition: transform .15s ease, box-shadow .15s ease, background .15s ease;
+      }
+      .sidebar-toggle:hover { background: var(--accent-hover); transform: translateY(-2px); box-shadow: 0 12px 28px rgba(37, 99, 235, 0.42); }
+      .sidebar-toggle:active { transform: scale(0.95); }
+      .fab-badge {
+        position: absolute; top: -4px; right: -4px; min-width: 22px; height: 22px; padding: 0 6px; box-sizing: border-box;
+        border-radius: 11px; background: #dc2626; color: #fff; font-size: 12px; font-weight: 700; line-height: 22px; text-align: center;
+        border: 2px solid var(--surface);
+      }
+      @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
       .toolbar { padding: 10px 12px; justify-content: center; }
       .stats, .legend { display: contents; }
       .row-break { flex-basis: 100%; height: 0; }
       .spacer { display: none; }
       .add-btn { margin-left: auto; }
+    }
+
+    /* จอที่มีแถบเมนูด้านล่าง ยกปุ่มลอยขึ้นไปอยู่เหนือแถบเมนู */
+    @media (max-width: 768px) {
+      .sidebar-toggle { bottom: calc(72px + 16px + env(safe-area-inset-bottom)); }
     }
 
     @media (max-width: 640px) {
@@ -449,6 +507,8 @@ export class CalendarComponent implements OnInit, OnDestroy {
   queueCollapsed = false;
   myOverdueCollapsed = false;
   myPendingCollapsed = false;
+  // ใช้กับจอเล็กเท่านั้น จอใหญ่แถบด้านซ้ายแสดงตลอดอยู่แล้ว
+  sidebarOpen = false;
   filterTech: string | null = null;
   hours = Array.from({ length: 24 }, (_, i) => i);
   showMonthPicker = false;
@@ -472,6 +532,17 @@ export class CalendarComponent implements OnInit, OnDestroy {
   }
   set query(value: string) {
     this.scheduleSearch.query = value;
+  }
+
+  @HostListener('document:keydown.escape')
+  onEscape() {
+    this.sidebarOpen = false;
+  }
+
+  // ตัวเลขบนปุ่มเปิดแถบด้านซ้ายในจอเล็ก นับงานค้างกับงานรออนุมัติหรือรอตรวจรับรวมกัน
+  get sidebarAlertCount(): number {
+    const overdue = this.auth.isSupervisor && this.showAll ? this.overdueOrders.length : this.myOverdueOrders.length;
+    return overdue + this.pendingApproval.length;
   }
 
   @HostListener('document:click', ['$event'])
@@ -759,7 +830,7 @@ export class CalendarComponent implements OnInit, OnDestroy {
       const rows = source.map(t => {
         const orders = ordersOnDate.filter(o => this.techIdOf(o) === t._id);
         const hrs = orders.reduce((a, o) => a + this.durationOf(o), 0);
-        return { techId: t._id, name: t.fullName, avatarUrl: t.avatarUrl as string | null | undefined, hoursLabel: hrs ? `${hrs} ${this.i18n.t['hoursUnit']}` : '', orders };
+        return { techId: t._id, name: t.fullName, avatarUrl: t.avatarUrl as string | null | undefined, hoursLabel: hrs ? `${hrs} ${this.i18n.t['hoursUnit']}` : '', ...this.assignLanes(orders) };
       });
       // งานอาจถูกมอบหมายให้ supervisor หรือ admin เอง ซึ่งไม่อยู่ในรายชื่อช่าง
       // เลยเพิ่มแถวให้ผู้รับงานคนอื่นๆ ด้วย กันไม่ให้งานหายไปเงียบๆ
@@ -772,13 +843,43 @@ export class CalendarComponent implements OnInit, OnDestroy {
           const orders = ordersOnDate.filter(o => this.techIdOf(o) === id);
           const hrs = orders.reduce((a, o) => a + this.durationOf(o), 0);
           const name = orders[0]?.technician?.fullName || id;
-          rows.push({ techId: id, name, avatarUrl: orders[0]?.technician?.avatarUrl, hoursLabel: hrs ? `${hrs} ${this.i18n.t['hoursUnit']}` : '', orders });
+          rows.push({ techId: id, name, avatarUrl: orders[0]?.technician?.avatarUrl, hoursLabel: hrs ? `${hrs} ${this.i18n.t['hoursUnit']}` : '', ...this.assignLanes(orders) });
         }
       }
       return rows;
     }
     const me = this.auth.currentUser;
-    return me ? [{ techId: me._id, name: me.fullName, avatarUrl: me.avatarUrl, hoursLabel: '', orders: ordersOnDate }] : [];
+    return me ? [{ techId: me._id, name: me.fullName, avatarUrl: me.avatarUrl, hoursLabel: '', ...this.assignLanes(ordersOnDate) }] : [];
+  }
+
+  // งานที่เวลาซ้อนกันให้แยกลงแถวย่อยคนละแถว จะได้ไม่วาดทับกัน
+  // งานเรียงตามเวลาเริ่มมาแล้ว แต่ละงานใช้แถวย่อยแรกที่งานก่อนหน้าจบแล้ว
+  private assignLanes(orders: WorkOrder[]) {
+    const laneEnds: number[] = [];
+    const placed = orders.map(order => {
+      const start = this.startOf(order);
+      const end = start + Math.max(this.durationOf(order), 0.01);
+      let lane = laneEnds.findIndex(laneEnd => laneEnd <= start);
+      if (lane === -1) {
+        lane = laneEnds.length;
+        laneEnds.push(end);
+      } else {
+        laneEnds[lane] = end;
+      }
+      return { order, lane };
+    });
+    return { placed, laneCount: Math.max(laneEnds.length, 1) };
+  }
+
+  // ความสูงของแต่ละแถวย่อยในไทม์ไลน์ กล่องงานสูง 46 และเว้นระยะห่าง 8
+  readonly laneBlockHeight = 46;
+  private readonly laneGap = 8;
+
+  blockTop(lane: number): number {
+    return this.laneGap + lane * (this.laneBlockHeight + this.laneGap);
+  }
+  trackHeight(laneCount: number): number {
+    return this.laneGap + laneCount * (this.laneBlockHeight + this.laneGap);
   }
 
   blockLeft(order: WorkOrder): string {

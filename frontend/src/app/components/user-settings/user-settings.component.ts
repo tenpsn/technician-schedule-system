@@ -185,13 +185,17 @@ import { getProvinceOptions, getProvinceLabel, getRegionLabel } from '../../cons
     .data-table { width: 100%; min-width: 640px; border-collapse: collapse; }
     .data-table th { background: var(--alt); color: var(--sub); border-bottom: 2px solid var(--accent); text-align: left; padding: 11px 20px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.05em; }
     .data-table td { padding: 10px 20px; border-bottom: 1px solid var(--line2); font-size: 13.5px; }
+    /* ไม่ให้หัวตาราง ป้ายสถานะ และเขต ถูกบีบจนตัดบรรทัด ถ้ายาวเกินจอให้เลื่อนตารางซ้ายขวาแทน */
+    .data-table th, .data-table td { white-space: nowrap; }
     .inactive-row { opacity: 0.6; }
     .data-table .avatar-col { width: 1%; padding-right: 0; }
     .user-avatar { border-radius: 8px; width: 34px; height: 34px; overflow: hidden; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: 12px; font-weight: 700; }
     .user-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .muted { color: var(--sub); }
-    .actions-cell { padding-right: 20px; width: 1%; white-space: nowrap; }
-    .actions-inner { display: flex; justify-content: flex-end; gap: 8px; }
+    .actions-cell { padding-right: 20px; width: 1%; white-space: nowrap; text-align: right; }
+    /* Safari บน iPhone คำนวณความกว้างช่องตารางที่ใส่ flex ผิด ปุ่มเลยล้นไปทับคอลัมน์สถานะ
+       ใช้ inline-flex กับความกว้างตามเนื้อหาจริง ช่องจะกว้างพอใส่ปุ่มเสมอ */
+    .actions-inner { display: inline-flex; width: max-content; gap: 8px; vertical-align: middle; }
     .actions-inner button { flex: 0 0 96px; text-align: center; }
     .empty-cell { text-align: center; color: var(--sub); padding: 30px; }
     .pagination-bar { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px 20px; border-top: 1px solid var(--line2); }
@@ -205,7 +209,7 @@ import { getProvinceOptions, getProvinceLabel, getRegionLabel } from '../../cons
     .page-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
     .page-input[type=number] { -moz-appearance: textfield; }
 
-    .badge { border-radius: var(--radius); font-size: 11.5px; font-weight: 600; padding: 3px 9px; color: var(--success-text); background: var(--success-bg); border: 1px solid var(--success-line); }
+    .badge { display: inline-block; white-space: nowrap; border-radius: var(--radius); font-size: 11.5px; font-weight: 600; padding: 3px 9px; color: var(--success-text); background: var(--success-bg); border: 1px solid var(--success-line); }
     .badge-off { color: var(--sub); background: var(--alt); border: 1px solid var(--line2); }
 
     .btn-delete { border-radius: var(--radius); height: 34px; padding: 0 12px; border: 1px solid var(--danger-line); background: var(--danger-bg); color: var(--danger-text); font-size: 12.5px; font-weight: 600; cursor: pointer; }
