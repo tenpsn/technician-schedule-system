@@ -1,0 +1,27 @@
+services:
+  backend:
+    # ตั้งชื่อเองเพื่อไม่ให้มีเลขลำดับต่อท้าย
+    container_name: technician-backend
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      # ใช้ PostgreSQL ที่ติดตั้งบนเครื่องเรา ไม่ได้สร้างฐานข้อมูลใน Docker
+      - DB_HOST=host.docker.internal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "3000:3000"
+    volumes:
+      # เก็บรูปที่อัปโหลดและ log ไว้บนเครื่อง ลบ container แล้วไฟล์ไม่หาย
+      - ./backend/uploads:/app/uploads
+      - ./backend/logs:/app/logs
+    restart: unless-stopped
+
+  frontend:
+    container_name: technician-frontend
+    build: ./frontend
+    ports:
+      - "4200:80"
+    restart: unless-stopped
+    depends_on:
+      - backend
