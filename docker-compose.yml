@@ -1,7 +1,7 @@
 services:
   backend:
     # ตั้งชื่อเองเพื่อไม่ให้มีเลขลำดับต่อท้าย
-    container_name: technician-backend
+    container_name: backend
     build: ./backend
     env_file: ./backend/.env
     environment:
@@ -18,7 +18,7 @@ services:
     restart: unless-stopped
 
   frontend:
-    container_name: technician-frontend
+    container_name: frontend
     build: ./frontend
     ports:
       - "4200:80"
